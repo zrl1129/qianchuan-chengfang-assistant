@@ -1,0 +1,18 @@
+# 运行环境（换电脑时用 一键部署.bat 重建）
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# 个人配置（含账户 ID 与 AI 密钥，绝不入库）
+config.json
+
+# 运行数据与报告（含经营数据，不入库）
+history/
+最新数据.json
+乘方赔付体检_最新.html
+
+# 调试/截图临时文件
+_prod_test.html
+_shot_prod.*
+*.log

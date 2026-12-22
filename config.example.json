@@ -1,0 +1,6 @@
+{
+  "aavid": "在这里填千川账户ID（纯数字）",
+  "ai_audit": true,
+  "ai_key": "在这里填智谱 AI 密钥（不填也能用，只是没有 AI 诊断/追问）",
+  "ai_model": "glm-4-flash-250414"
+}
