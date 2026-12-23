@@ -250,6 +250,7 @@ def login_mode() -> int:
 
     async def _wait_login() -> bool:
         from playwright.async_api import async_playwright
+        aavid = load_aavid() or ""
         async with async_playwright() as pw:
             browser = await pw.chromium.connect_over_cdp(CDP)
             ctx = browser.contexts[0]
@@ -259,12 +260,33 @@ def login_mode() -> int:
                     cookies = await ctx.cookies()
                     has_session = any(
                         c.get("name") in ("sessionid", "sessionid_ss")
-                        and "jinritemai.com" in (c.get("domain") or "")
+                        and any(k in (c.get("domain") or "") for k in ("jinritemai.com", "oceanengine.com"))
                         for c in cookies
                     )
                     pg = next((p for p in ctx.pages if "oceanengine.com" in (p.url or "") or "jinritemai.com" in (p.url or "")), None)
                     url = (pg.url or "").lower() if pg else ""
                     if has_session and "/login" not in url and "passport" not in url:
+                        # 升级版账户列表页：自动点目标账户的「查看计划」，切到该账户的计划页
+                        if pg and "account-manage/ecp/bidding/universe/account" in url and aavid:
+                            try:
+                                clicked = await pg.evaluate('''(aavid) => {
+                                  const rows=[...document.querySelectorAll('tr')];
+                                  const r=rows.find(x=>(x.innerText||'').includes(aavid));
+                                  if(!r) return false;
+                                  const btn=[...r.querySelectorAll('span,a,button')].find(e=>(e.innerText||'').trim()==='查看计划');
+                                  if(!btn) return false;
+                                  btn.click(); return true;
+                                }''', aavid)
+                                if clicked:
+                                    for _ in range(10):
+                                        await asyncio.sleep(1)
+                                        if any(
+                                            "universe/uni" in (x.url or "") or "qianchuan.jinritemai.com" in (x.url or "")
+                                            for x in ctx.pages
+                                        ):
+                                            break
+                            except Exception:
+                                pass
                         return True
                 except Exception:
                     continue
@@ -516,6 +538,43 @@ JS_PLANS = r"""async (args) => {
   }
 }"""
 
+JS_EBP_PLANS = r"""async (args) => {
+  const { ebpid, startTime, endTime } = args;
+  try {
+    const r = await fetch('/api/ebp/promotion/ecp/get_roi2_ad_list?ebpid=' + encodeURIComponent(ebpid), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
+      body: JSON.stringify({
+        startTime, endTime,
+        cascadeMetrics: ['ad_name', 'ad_id'],
+        fields: ['stat_cost_for_roi2','total_pay_order_count_for_roi2','total_pay_order_gmv_for_roi2',
+                 'total_prepay_and_pay_order_roi2','total_cost_per_pay_order_for_roi2',
+                 'total_pay_order_coupon_amount_for_roi2','total_pay_order_gmv_include_coupon_for_roi2'],
+        orderField: 'stat_cost_for_roi2', orderType: 1,
+        offset: 1, limit: 200, accountType: 80,
+        filter: { pricingCategory: [2], campaign: { marketingGoal: ['1'] }, ad: {} },
+        refer: 'ebp,7460465270428139529,7471055054527823910,ebp_promotion_ecp_roi2_product_ad'
+      })
+    });
+    if (!r.ok) return { ok: false, error: '升级版计划接口 HTTP ' + r.status };
+    const j = await r.json();
+    if (j.code !== 0) return { ok: false, error: (j.msg || '升级版计划接口返回异常') };
+    const ads = ((j.data || {}).list) || [];
+    return {
+      ok: true,
+      plans: ads.map(a => ({
+        id: a.ad_id,
+        name: a.ad_name || '',
+        goal: a.ecp_roi2_goal,
+        budget: a.ad_budget,
+        deliveryName: a.ad_status_name || '',
+        advertiserId: a.advertiser_id || '',
+        goodsName: a.ad_goods_first_name || '',
+        metrics: a.metrics || {}
+      }))
+    };
+  } catch (e) { return { ok: false, error: String(e) }; }
+}"""
+
 JS_HOURLY = r"""async (args) => {
   const { ids, aavid, start, end } = args;
   const conds = [
@@ -737,6 +796,46 @@ def build_plan_from_api(x: dict) -> dict:
     }
 
 
+def build_plan_from_ebp(x: dict) -> dict:
+    """把 2026-12-23 升级版 get_roi2_ad_list 的计划字段整理成内部统一格式。"""
+    p = build_plan_from_api({
+        "id": x.get("id"),
+        "name": x.get("name"),
+        "goal": x.get("goal"),
+        "deliveryName": x.get("deliveryName"),
+        "budget": None,
+        "protect": None,
+        "compStatus": None,
+    })
+    m = x.get("metrics") or {}
+
+    def _f(k: str) -> float:
+        try:
+            return float(m.get(k) or 0.0)
+        except Exception:
+            return 0.0
+
+    try:
+        p["budget"] = round(float(x.get("budget")), 2) if x.get("budget") not in (None, "") else None
+    except Exception:
+        p["budget"] = None
+    spend = _f("stat_cost_for_roi2")
+    orders = _f("total_pay_order_count_for_roi2")
+    roi = _f("total_prepay_and_pay_order_roi2")
+    p["spend"] = spend
+    p["orders"] = orders
+    p["roi"] = roi if orders > 0 else None
+    p["user_pay_gmv"] = _f("total_pay_order_gmv_for_roi2")
+    p["gross_gmv"] = _f("total_pay_order_gmv_include_coupon_for_roi2")
+    p["gross_order_cost"] = _f("total_cost_per_pay_order_for_roi2") if orders > 0 else None
+    p["order_cost"] = p["gross_order_cost"]
+    p["commission"] = _f("total_pay_order_coupon_amount_for_roi2")
+    p["_ebp"] = True
+    p["_goods_name"] = x.get("goodsName") or ""
+    p["_advertiser_id"] = x.get("advertiserId") or ""
+    return p
+
+
 def _agg_rows(rows: list[dict]) -> dict:
     cost = gmv = orders = real = pay_gmv = pay_orders = gmv7 = comm = 0.0
     for x in rows:
@@ -852,20 +951,26 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
     day = now.strftime("%Y-%m-%d")
     end_str = now.strftime("%Y-%m-%d %H:%M:59")
     start_str = day + " 00:00:00"
-    next_day = datetime(now.year, now.month, now.day).timestamp() + 86400
-    log_end = datetime.fromtimestamp(next_day).strftime("%Y-%m-%d 00:00:00")
+    day0 = int(datetime(now.year, now.month, now.day).timestamp())
+    day1 = day0 + 86400
+    log_end = datetime.fromtimestamp(day1).strftime("%Y-%m-%d 00:00:00")
 
     async with async_playwright() as pw:
         browser = await pw.chromium.connect_over_cdp(CDP)
         ctx = browser.contexts[0]
         target_url = LIST_URL.format(aavid=aavid)
-        page = next((p for p in ctx.pages if "qianchuan.jinritemai.com" in (p.url or "")), None)
+        page = next((p for p in ctx.pages if any(k in (p.url or "") for k in (
+            "qianchuan.jinritemai.com", "business.oceanengine.com/ebp/account-manage/ecp/bidding/universe",
+        ))), None)
         created = False
         if page is None:
             page = await ctx.new_page()
             created = True
         try:
-            on_target = "overall-prom" in (page.url or "") and aavid in (page.url or "")
+            on_target = (
+                ("overall-prom" in (page.url or "") and aavid in (page.url or ""))
+                or "universe/uni" in (page.url or "")
+            )
             if not on_target:
                 await _goto_lenient(page, target_url)
                 # 登录失效时千川会连续跳转到巨量引擎升级版/登录页，等 URL 稳定后再读，避免导航竞态
@@ -892,7 +997,8 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                 "用你平时能看到千川账户的那个抖音号扫码登录一次，再重新双击看赔付。"
             )
             cur_url = (page.url or "").lower()
-            login_redirect = any(k in cur_url for k in ("oew_src=ecp_login", "/login", "passport"))
+            # oew_src=ecp_login 是从登录入口跳转的正常参数，不能当登录失效判断
+            login_redirect = any(k in cur_url for k in ("/login", "passport"))
             no_account = "当前暂无账户数据" in text or "合计（0项）" in text
             if (
                 login_redirect or no_account
@@ -905,38 +1011,57 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
             # 1) 计划列表 + 单条计划详情（拿成本保障「保」状态）
             # 2) 分时数据 3) 操作日志
             api = None
-            for _ in range(3):
+            for _ in range(2):
                 try:
                     api = await _eval_retry(page, JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
                 except Exception:
                     api = None
                 if api and api.get("ok") and api.get("plans"):
                     break
-                await asyncio.sleep(2)
+                await asyncio.sleep(1.5)
             summary, plans, total_count = {}, [], 0
+            ebp_mode = False
             if api and api.get("ok") and api.get("plans"):
                 plans = [build_plan_from_api(x) for x in (api.get("plans") or [])]
                 total_count = len(plans)
             else:
-                # 兜底：如果页面改回旧表格样式，仍按老办法读表格
-                async def _wait_rows(seconds: int) -> int:
-                    for _ in range(seconds):
-                        n = await _eval_retry(page, "() => document.querySelectorAll('tr[data-row-key]').length", tries=3)
-                        if n and n > 1:
-                            return n
-                        await asyncio.sleep(1)
-                    return 0
+                # 2026-12-23 起千川计划页迁到巨量引擎升级版，改用升级版同源接口
+                m = re.search(r"ebpid=(\d+)", page.url or "")
+                ebpid = m.group(1) if m else "1865134940621320"
+                ebp = None
+                try:
+                    ebp = await _eval_retry(
+                        page, JS_EBP_PLANS,
+                        {"ebpid": ebpid, "startTime": str(day0), "endTime": str(day1)},
+                    )
+                except Exception as e:
+                    ebp = {"ok": False, "error": str(e)}
+                if ebp and ebp.get("ok") and ebp.get("plans"):
+                    plans = [build_plan_from_ebp(x) for x in (ebp.get("plans") or [])]
+                    # 只留当前 aavid 的计划
+                    plans = [p for p in plans if not p.get("_advertiser_id") or str(p["_advertiser_id"]) == str(aavid)]
+                    total_count = len(plans)
+                    ebp_mode = True
+                else:
+                    # 兜底：如果页面改回旧表格样式，仍按老办法读表格
+                    async def _wait_rows(seconds: int) -> int:
+                        for _ in range(seconds):
+                            n = await _eval_retry(page, "() => document.querySelectorAll('tr[data-row-key]').length", tries=3)
+                            if n and n > 1:
+                                return n
+                            await asyncio.sleep(1)
+                        return 0
 
-                n = await _wait_rows(12)
-                if n == 0:
-                    try:
-                        await _goto_lenient(page, LIST_URL.format(aavid=aavid))
-                    except Exception:
-                        pass
-                    n = await _wait_rows(12)
-                await page.wait_for_timeout(800)
-                rows = await _eval_retry(page, JS_ROWS, tries=3)
-                summary, plans, total_count = parse_plans_from_rows(rows)
+                    n = await _wait_rows(8)
+                    if n == 0:
+                        try:
+                            await _goto_lenient(page, LIST_URL.format(aavid=aavid))
+                        except Exception:
+                            pass
+                        n = await _wait_rows(8)
+                    await page.wait_for_timeout(800)
+                    rows = await _eval_retry(page, JS_ROWS, tries=3)
+                    summary, plans, total_count = parse_plans_from_rows(rows)
             if not plans:
                 err = str((api or {}).get("error") or "")
                 code = (api or {}).get("code")
@@ -948,18 +1073,44 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                 )
 
             ids = [p["id"] for p in plans if p.get("id")]
-            hourly = await _eval_retry(
-                page, JS_HOURLY,
-                {"ids": ids, "aavid": aavid, "start": start_str, "end": end_str},
-            )
-            logs = await _eval_retry(
-                page, JS_LOGS,
-                {"ids": ids, "aavid": aavid, "start": start_str, "end": log_end},
-            )
+            hourly, logs = {}, {}
+            if not ebp_mode:
+                try:
+                    hourly = await _eval_retry(
+                        page, JS_HOURLY,
+                        {"ids": ids, "aavid": aavid, "start": start_str, "end": end_str},
+                    )
+                except Exception:
+                    hourly = {}
+                try:
+                    logs = await _eval_retry(
+                        page, JS_LOGS,
+                        {"ids": ids, "aavid": aavid, "start": start_str, "end": log_end},
+                    )
+                except Exception:
+                    logs = {}
             hrows = (hourly or {}).get("rows") or []
             if (hourly or {}).get("ok") and hrows:
                 # 用分时接口汇总：总览 + 每条计划的成交 / 售前售后 / 签收结算口径
                 summary = derive_stats(plans, hrows)
+            elif ebp_mode:
+                spend = sum(float(p.get("spend") or 0) for p in plans)
+                orders = sum(float(p.get("orders") or 0) for p in plans)
+                gmv = sum(float(p.get("user_pay_gmv") or 0) for p in plans)
+                gross_gmv = sum(float(p.get("gross_gmv") or 0) for p in plans)
+                summary = {
+                    "spend": round(spend, 2),
+                    "roi": round(gmv / spend, 2) if spend > 0 else None,
+                    "net_gmv": round(gmv, 2),
+                    "orders": round(orders),
+                    "order_cost": round(spend / orders, 2) if orders > 0 else None,
+                    "gross_orders": round(orders),
+                    "gross_gmv": round(gross_gmv, 2),
+                    "refund_1h": 0.0,
+                    "settle_rate": 0.0,
+                    "gmv_7d": 0.0,
+                    "commission": 0.0,
+                }
         finally:
             if created:
                 try:
@@ -2036,6 +2187,11 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
     by_id = {c["id"]: c for c in comps}
 
     # ---------------- 结论（Hero）
+    ebp_note = (
+        " 注：12/23 巨量引擎升级版暂不提供「保」标记、分时与操作日志，"
+        "赔付资格请以平台页面为准；下面计划、消耗、订单、ROI 均为实时真实值。"
+        if (not data.get("hourly_ok") and not data.get("logs_ok")) else ""
+    )
     if ana["eligible_n"] > 0:
         hero_cls = "good"
         hero_title = f"今天预计能赔 {fmt_money(ana['total_est'])}"
@@ -2045,8 +2201,12 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
         )
     elif ana["insured_n"] == 0:
         hero_cls = "bad"
-        hero_title = "今天没有可赔付的计划"
-        hero_sub = "当前没有任何计划处于成本保障范围（列表状态里没有「保」）。"
+        hero_title = "升级版数据已读取（保标记暂不可读）" if ebp_note else "今天没有可赔付的计划"
+        hero_sub = (
+            f"共 {len(comps)} 条计划已读到实时消耗与订单；升级版暂不显示「保」标记与分时/日志，"
+            "无法自动判定赔付资格，请以平台页面为准。"
+            if ebp_note else "当前没有任何计划处于成本保障范围（列表状态里没有「保」）。"
+        )
     else:
         hero_cls = "bad"
         hero_title = "今天拿不到赔付"
@@ -2054,6 +2214,7 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
             f"共 {len(comps)} 条计划，其中 {ana['insured_n']} 条带「保」在成本保障范围；"
             "但没有一条同时满足：订单 ≥10 单、实际 ROI 低于门槛（= 加权目标 ROI × 80%）、今天没有违规操作。"
         )
+    hero_sub += ebp_note
 
     nearest_html = ""
     near = by_id.get(ana["nearest_id"]) if ana.get("nearest_id") else None
