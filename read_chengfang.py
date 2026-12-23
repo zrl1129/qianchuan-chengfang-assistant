@@ -100,7 +100,8 @@ def _launch_chrome(visible: bool = False, url: str = QIANCHUAN_HOME) -> None:
         "--no-default-browser-check",
     ]
     if visible:
-        args += ["--new-window", url]
+        # 显式指定可见坐标，避免沿用后台隐藏窗口的 -32000 位置导致登录页跑到屏幕外拉不回来
+        args += ["--new-window", "--window-position=120,80", "--window-size=1280,860", url]
     else:
         args += ["--window-position=-32000,-32000", "--window-size=1280,800", url]
     flags = 0
