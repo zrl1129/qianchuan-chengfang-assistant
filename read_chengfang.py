@@ -2207,6 +2207,231 @@ def _ai_section(ana: dict, aavid: str) -> str:
     return "".join(out) + ask
 
 
+_ROI_CHANGE_RE = re.compile(r"综合营销ROI目标[:：]\s*([\d.]+)\s*->\s*([\d.]+)")
+_VIDEO_ADD_RE = re.compile(r"增加视频ID[:：]\s*([0-9,\s]+)")
+_VIDEO_DEL_RE = re.compile(r"删除视频ID[:：]\s*([0-9,\s]+)")
+
+
+def _ops_stats(data: dict) -> dict:
+    """从抓取数据里统计「操作强度 / 计划空转」指标，供逐日复盘对比。"""
+    logs = data.get("logs") or {}
+    plans = data.get("plans") or []
+    s = data.get("summary") or {}
+    roi_changes = []
+    add_ids, del_ids = set(), set()
+    new_ids = set()
+    sys_fix = 0
+    for pid, items in (logs.items() if isinstance(logs, dict) else []):
+        for lg in (items or []):
+            title = lg.get("title") or ""
+            content = " || ".join(lg.get("content") or [])
+            t = str(lg.get("time") or "")
+            if title == "新建" and ("计划状态: 新建完成" in content or "付费方式" in content):
+                new_ids.add(str(pid))
+            if lg.get("operator") == "系统" or "一键修复" in content:
+                sys_fix += 1
+            for m in _ROI_CHANGE_RE.finditer(content):
+                roi_changes.append({
+                    "time": t, "pid": str(pid), "old": float(m.group(1)), "new": float(m.group(2)),
+                })
+            for m in _VIDEO_ADD_RE.finditer(content):
+                add_ids.update(x.strip() for x in m.group(1).split(",") if x.strip().isdigit())
+            for m in _VIDEO_DEL_RE.finditer(content):
+                del_ids.update(x.strip() for x in m.group(1).split(",") if x.strip().isdigit())
+
+    # 同一计划两次改 ROI 间隔不足 1 小时 → 平台成本保障可能失格
+    by_pid = {}
+    for rc in roi_changes:
+        by_pid.setdefault(rc["pid"], []).append(rc)
+    roi_risk = 0
+    roi_by_plan = []
+    for pid, chs in by_pid.items():
+        chs.sort(key=lambda x: x["time"])
+        risk = 0
+        for a, b in zip(chs, chs[1:]):
+            da, db = _safe_dt(a["time"]), _safe_dt(b["time"])
+            if da and db and 0 <= (db - da).total_seconds() < 3600:
+                risk += 1
+        roi_risk += risk
+        name = next((p.get("name") or pid for p in plans if str(p.get("id")) == pid), pid)
+        roi_by_plan.append({
+            "name": name, "n": len(chs), "first": chs[0]["old"], "last": chs[-1]["new"],
+            "times": [x["time"][11:16] for x in chs], "risk": risk,
+        })
+    roi_by_plan.sort(key=lambda x: (-x["n"], x["name"]))
+
+    today = str(data.get("fetched_at") or datetime.now().isoformat())[:10]
+    zero_old, zero_new = [], []
+    for p in plans:
+        if (p.get("spend") or 0) > 0 or p.get("paused"):
+            continue
+        pid = str(p.get("id") or "")
+        is_new = pid in new_ids or str(p.get("name") or "").startswith(today)
+        (zero_new if is_new else zero_old).append(p)
+
+    return {
+        "date": today,
+        "fetched_at": data.get("fetched_at") or "",
+        "plan_n": len(plans),
+        "insured_n": sum(1 for p in plans if p.get("insured")),
+        "spend": s.get("spend") or 0,
+        "orders": s.get("orders") or 0,
+        "roi": s.get("roi"),
+        "roi_changes": roi_changes,
+        "roi_risk": roi_risk,
+        "roi_by_plan": roi_by_plan,
+        "video_add": len(add_ids),
+        "video_del": len(del_ids),
+        "new_n": len(new_ids),
+        "sys_fix": sys_fix,
+        "zero_old": zero_old,
+        "zero_new": zero_new,
+    }
+
+
+def build_ops_review(data: dict, aavid: str) -> str:
+    """固定复盘板块：改 ROI 次数 / 素材增删 / 0 消耗计划 的当日明细与逐日变化。"""
+    cur = _ops_stats(data)
+    hist = BASE / "history"
+    days = []
+    if hist.exists():
+        for fp in sorted(hist.glob("*.json"), reverse=True)[:7]:
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                st = _ops_stats(d)
+                st["date"] = fp.stem
+                days.append(st)
+            except Exception:
+                continue
+    if days and days[0]["date"] == cur["date"]:
+        days[0] = cur
+    else:
+        days.insert(0, cur)
+    prev = days[1] if len(days) > 1 else None
+
+    def _delta(a, b, fmt=lambda x: str(x)):
+        if b is None:
+            return ""
+        try:
+            diff = float(a) - float(b)
+        except (TypeError, ValueError):
+            return ""
+        if abs(diff) < 0.005:
+            return "<span class='dim'>持平</span>"
+        cls = "b-ok" if diff > 0 else "b-bad"
+        return f"<span class='{cls}'>{'+' if diff > 0 else ''}{fmt(diff)}</span>"
+
+    day_rows = []
+    for i, st in enumerate(days):
+        last = days[i + 1] if i + 1 < len(days) else None
+        roi_txt = ("%.2f" % st["roi"]) if st.get("roi") is not None else "--"
+        chg = (
+            f"消耗 {_delta(st['spend'], last['spend'], lambda x: fmt_money(x))} · "
+            f"订单 {_delta(st['orders'], last['orders'], lambda x: fmt_int(x))} · "
+            f"改ROI {_delta(len(st['roi_changes']), len(last['roi_changes']), lambda x: f'{int(x)}次')}"
+        ) if last else "<span class='dim'>首日基线</span>"
+        day_rows.append(
+            "<tr>"
+            f"<td class='pname'>{esc(st['date'])}{' <span class=\"badge\">本次</span>' if i == 0 else ''}</td>"
+            f"<td class='dim'>{esc((st.get('fetched_at') or '')[11:16])}</td>"
+            f"<td class='num'>{st['plan_n']}</td>"
+            f"<td class='num'>{fmt_money(st['spend'])}</td>"
+            f"<td class='num'>{fmt_int(st['orders'])}</td>"
+            f"<td class='num'>{roi_txt}</td>"
+            f"<td class='num'>{st['insured_n']}</td>"
+            f"<td class='num'>{len(st['roi_changes'])}</td>"
+            f"<td class='num'>+{st['video_add']} / -{st['video_del']}</td>"
+            f"<td class='num'>{st['new_n']}</td>"
+            f"<td class='num'>{len(st['zero_old']) + len(st['zero_new'])}</td>"
+            f"<td style='font-size:12px'>{chg}</td>"
+            "</tr>"
+        )
+
+    roi_rows = []
+    for x in cur["roi_by_plan"]:
+        flag = "<span class='b-bad'>间隔&lt;1h 有失格风险</span>" if x["risk"] else "<span class='dim'>正常</span>"
+        roi_rows.append(
+            "<tr>"
+            f"<td class='pname'>{esc(short_name(x['name']))}</td>"
+            f"<td class='num'>{x['n']} 次</td>"
+            f"<td class='num'>{x['first']:.2f} → {x['last']:.2f}</td>"
+            f"<td class='dim'>{esc('、'.join(x['times']))}</td>"
+            f"<td>{flag}</td>"
+            "</tr>"
+        )
+    if not roi_rows:
+        roi_rows.append("<tr><td colspan='5' class='dim'>今天没有改过 ROI 目标。</td></tr>")
+
+    def _zero_list(items, label):
+        if not items:
+            return f"<div class='dim'>{label}：无</div>"
+        links = "、".join(
+            f"<a href='{edit_url(aavid, str(p.get('id') or ''))}' target='_blank' rel='noreferrer'>{esc(short_name(p.get('name') or ''))}</a>"
+            for p in items
+        )
+        return f"<div style='margin:6px 0'><b>{label}（{len(items)} 条）</b>：{links}</div>"
+
+    heavy = len(cur["roi_changes"]) >= 10 or (cur["video_add"] + cur["video_del"]) >= 20
+    risk_txt = (
+        f"其中 <b>{cur['roi_risk']}</b> 次间隔不足 1 小时（有丢成本保障风险）；"
+        if cur["roi_risk"] else ""
+    )
+    if heavy or cur["roi_risk"]:
+        concl = (
+            f"<div class='concl warn'><b>一句话结论：</b>今天改了 <b>{len(cur['roi_changes'])}</b> 次 ROI 目标、"
+            f"增删素材 <b>+{cur['video_add']} / -{cur['video_del']}</b> 个，{risk_txt}"
+            f"还有 <b>{len(cur['zero_old']) + len(cur['zero_new'])}</b> 条计划 0 消耗。"
+            "操作过频会让控成本模型反复重学、系统只给试探流量；先停手 24 小时再看量。</div>"
+        )
+    else:
+        concl = (
+            f"<div class='concl'><b>一句话结论：</b>今天改了 <b>{len(cur['roi_changes'])}</b> 次 ROI 目标、"
+            f"增删素材 <b>+{cur['video_add']} / -{cur['video_del']}</b> 个，0 消耗计划 <b>{len(cur['zero_old']) + len(cur['zero_new'])}</b> 条。"
+            "操作节奏平稳，量起不来更可能是转化或素材本身的问题。</div>"
+        )
+    delta_line = ""
+    if prev:
+        delta_line = (
+            f"<div class='hint' style='margin-top:8px'>和上一天（{esc(prev['date'])}）比："
+            f"消耗 {_delta(cur['spend'], prev['spend'], lambda x: fmt_money(x))} · "
+            f"订单 {_delta(cur['orders'], prev['orders'], lambda x: fmt_int(x))} · "
+            f"计划 {_delta(cur['plan_n'], prev['plan_n'], lambda x: f'{int(x)}条')} · "
+            f"改 ROI {_delta(len(cur['roi_changes']), len(prev['roi_changes']), lambda x: f'{int(x)}次')} · "
+            f"0 消耗 {_delta(len(cur['zero_old']) + len(cur['zero_new']), len(prev['zero_old']) + len(prev['zero_new']), lambda x: f'{int(x)}条')}</div>"
+        )
+
+    return (
+        "<section class='panel' id='ops'>"
+        "<h2>操作复盘 · 逐日变化 <span class='aibadge'>每次抓完自动更新</span></h2>"
+        "<div class='hint'>把「改 ROI 次数 / 素材增删 / 0 消耗计划」按天固定记下来（素材数是去重后的视频条数）。"
+        "一天里反复下调 ROI 目标、大进大出换视频，会让控成本模型一直重新学习；"
+        "而且当天两次改 ROI 间隔不足 1 小时，可能直接丢掉成本保障资格。</div>"
+        "<div class='kpis'>"
+        f"<div class='kpi'><div class='k'>今日改 ROI 次数</div><div class='v'>{len(cur['roi_changes'])}</div></div>"
+        f"<div class='kpi'><div class='k'>素材增 / 删</div><div class='v'>+{cur['video_add']} / -{cur['video_del']}</div></div>"
+        f"<div class='kpi'><div class='k'>今日新建计划</div><div class='v'>{cur['new_n']}</div></div>"
+        f"<div class='kpi'><div class='k'>老计划 0 消耗</div><div class='v'>{len(cur['zero_old'])}</div></div>"
+        f"<div class='kpi'><div class='k'>新计划 0 消耗</div><div class='v'>{len(cur['zero_new'])}</div></div>"
+        "</div>"
+        f"{concl}{delta_line}"
+        "<h3 style='font-size:15px;margin:18px 0 8px'>逐日变化（最近最多 7 天）</h3>"
+        "<div class='tbl-wrap'><table><thead><tr>"
+        "<th>日期</th><th>抓取</th><th class='num'>计划</th><th class='num'>消耗</th><th class='num'>订单</th>"
+        "<th class='num'>ROI</th><th class='num'>带保</th><th class='num'>改ROI</th><th class='num'>素材+/-</th>"
+        "<th class='num'>新建</th><th class='num'>0消耗</th><th>较上日</th>"
+        "</tr></thead><tbody>" + "".join(day_rows) + "</tbody></table></div>"
+        "<details class='fold' style='margin-top:12px'>"
+        f"<summary>今日改 ROI 明细（{len(cur['roi_by_plan'])} 条计划）与 0 消耗清单</summary>"
+        "<div class='tbl-wrap'><table><thead><tr><th>计划</th><th class='num'>次数</th><th class='num'>目标变化</th>"
+        "<th>改动时间</th><th>保障红线</th></tr></thead><tbody>" + "".join(roi_rows) + "</tbody></table></div>"
+        "<div class='prod-sum' style='margin-top:12px'>"
+        + _zero_list(cur["zero_old"], "老计划有预算但 0 消耗（没抢到量）")
+        + _zero_list(cur["zero_new"], "今日新建 0 消耗（冷启动期）")
+        + (f"<div class='dim'>另有系统「一键修复」自动改素材 {cur['sys_fix']} 次。</div>" if cur["sys_fix"] else "")
+        + "</div></details></section>"
+    )
+
+
 def build_report(data: dict, ana: dict, aavid: str) -> str:
     s = data.get("summary") or {}
     comps = ana["comps"]
@@ -2712,6 +2937,8 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
         if log_rows else "<div class='dim'>今天没有任何改动记录（没改预算、没改 ROI、没暂停）。</div>"
     )
 
+    ops_html = build_ops_review(data, aavid)
+
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2727,7 +2954,8 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
   <a class="nav-item" href="#check"><span class="num">04</span>赔付体检</a>
   <a class="nav-item" href="#actions"><span class="num">05</span>行动建议</a>
   <a class="nav-item" href="#funnel"><span class="num">06</span>售前售后</a>
-  <a class="nav-item" href="#rules"><span class="num">07</span>规则口径</a>
+  <a class="nav-item" href="#ops"><span class="num">07</span>操作复盘</a>
+  <a class="nav-item" href="#rules"><span class="num">08</span>规则口径</a>
   <div class="side-foot">想刷新数据？<br>再双击桌面「双击看乘方赔付.bat」<br><b>平时只读；只有你点「确认执行」才会改计划</b></div>
 </aside>
 <div class="maincol">
@@ -2804,6 +3032,8 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
     <b>7 日结算</b>是平台按签收后退款回传的 7 天口径，最接近真正到手的钱。抖店物流签收明细不在千川里，这里用 7 日结算当“签收口径”，不是抖店后台的物流签收表。
   </div>
 </section>
+
+{ops_html}
 
 <details class="fold">
   <summary>全部计划一览（{len(comps)} 条：投放中 {active_n} 条 · 带「保」{ana['insured_n']} 条）</summary>
