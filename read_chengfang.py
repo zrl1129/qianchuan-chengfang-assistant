@@ -200,15 +200,57 @@ def close_helper_chrome() -> None:
         pass
 
 
+def _clear_helper_login_cookies(url: str = QIANCHUAN_HOME) -> None:
+    """清掉工具专用 Chrome 里失效/串号的巨量·千川登录 cookie，强制回到扫码登录页。
+
+    只操作 QianchuanAssistantChrome 专用实例（先做身份校验），绝不碰用户自己的 Chrome。
+    """
+    import asyncio
+    from playwright.async_api import async_playwright
+
+    async def _run():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.connect_over_cdp(CDP)
+            ctx = browser.contexts[0]
+            cookies = await ctx.cookies()
+            kill = [
+                c for c in cookies
+                if any(k in (c.get("domain") or "") for k in (
+                    "oceanengine.com", "jinritemai.com", "bytedance.com", "bytedanceapi.com",
+                ))
+            ]
+            if kill:
+                await ctx.clear_cookies(cookies=kill)
+            page = next((p for p in ctx.pages if (p.url or "").startswith("http")), None)
+            if page is None:
+                page = await ctx.new_page()
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception:
+                pass
+
+    for _ in range(40):
+        if cdp_alive() and debug_port_is_helper():
+            break
+        time.sleep(0.5)
+    asyncio.run(_run())
+
+
 def login_mode() -> int:
-    """打开一个可见的专用 Chrome 窗口，让用户扫码登录千川一次。"""
+    """打开一个可见的专用 Chrome 窗口，先清掉旧登录态，再让用户扫码登录千川一次。"""
     log("正在打开「千川登录专用窗口」…（和你平时用的 Chrome 是分开的，不会影响你原来的窗口）")
     close_helper_chrome()
     time.sleep(1)
     _launch_chrome(visible=True, url=QIANCHUAN_HOME)
+    log("正在清掉专用窗口里旧的登录态，让扫码页能正常显示…")
+    try:
+        _clear_helper_login_cookies()
+    except Exception as e:
+        log(f"清理旧登录态时遇到提示：{e}（不影响，请继续在窗口里操作）")
     log("")
-    log("请在弹出的窗口里用抖音 App 扫码登录千川（和平时登录一样）。")
-    log("登录成功、能看到千川页面后，直接关闭这个窗口即可。")
+    log("请在弹出的窗口里用抖音 App 扫码登录千川：")
+    log("  ★ 一定要用你平时能看到千川账户的那个抖音号扫码（别用没有账户权限的号）")
+    log("登录成功、能看到千川计划页面后，直接关闭这个窗口即可。")
     log("然后回到桌面双击「双击看乘方赔付.bat」就能用了。")
     return 0
 
@@ -807,11 +849,18 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
             except Exception:
                 pass
             login_err = (
-                "千川登录态失效了：请双击桌面「千川乘方助手」里的「登录千川.bat」扫码登录一次，再重新双击看赔付。"
+                "千川登录态失效了，或当前专用窗口登录的账号下没有千川账户："
+                "请双击桌面「千川乘方助手」里的「登录千川.bat」，"
+                "用你平时能看到千川账户的那个抖音号扫码登录一次，再重新双击看赔付。"
             )
             cur_url = (page.url or "").lower()
             login_redirect = any(k in cur_url for k in ("oew_src=ecp_login", "/login", "passport"))
-            if login_redirect or "扫码登录" in text or "验证码登录" in text or "请登录" in text or "手机号登录" in text:
+            no_account = "当前暂无账户数据" in text or "合计（0项）" in text
+            if (
+                login_redirect or no_account
+                or "扫码登录" in text or "验证码登录" in text
+                or "请登录" in text or "手机号登录" in text
+            ):
                 raise RuntimeError(login_err)
 
             # 2026-12-22 起千川乘方页面改版（计划视图表格不再渲染行），改为直接调用页面同源接口：
