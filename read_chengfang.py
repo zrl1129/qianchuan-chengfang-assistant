@@ -747,6 +747,27 @@ def derive_stats(plans: list[dict], hourly_rows: list[dict]) -> dict:
     return summary
 
 
+_NAV_ERR = (
+    "execution context was destroyed", "cannot find context", "frame was detached",
+    "navigation", "target closed", "page closed",
+)
+
+
+async def _eval_retry(page, expr, arg=None, tries: int = 5, wait: float = 1.2):
+    """页面 SPA 自动跳转时 evaluate 会报 Execution context was destroyed，等待后重试。"""
+    last = None
+    for i in range(tries):
+        try:
+            return await page.evaluate(expr, arg) if arg is not None else await page.evaluate(expr)
+        except Exception as e:
+            last = e
+            msg = str(e).lower()
+            if not any(k in msg for k in _NAV_ERR) or i == tries - 1:
+                raise
+            await asyncio.sleep(wait)
+    raise last
+
+
 async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
     from playwright.async_api import async_playwright
 
@@ -767,23 +788,36 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
             created = True
         try:
             await page.goto(LIST_URL.format(aavid=aavid), wait_until="domcontentloaded", timeout=60000)
-            await asyncio.sleep(3)
+            # 登录失效时千川会连续跳转到巨量引擎升级版/登录页，等 URL 稳定后再读，避免导航竞态
+            last_url, stable = page.url, 0
+            for _ in range(12):
+                await asyncio.sleep(0.5)
+                cur = page.url
+                if cur == last_url:
+                    stable += 1
+                    if stable >= 3:
+                        break
+                else:
+                    last_url, stable = cur, 0
+            await asyncio.sleep(2)
 
             text = ""
             try:
-                text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                text = await _eval_retry(page, "() => document.body ? document.body.innerText : ''", tries=3)
             except Exception:
                 pass
             login_err = (
                 "千川登录态失效了：请双击桌面「千川乘方助手」里的「登录千川.bat」扫码登录一次，再重新双击看赔付。"
             )
-            if "扫码登录" in text or "验证码登录" in text or "请登录" in text or "手机号登录" in text:
+            cur_url = (page.url or "").lower()
+            login_redirect = any(k in cur_url for k in ("oew_src=ecp_login", "/login", "passport"))
+            if login_redirect or "扫码登录" in text or "验证码登录" in text or "请登录" in text or "手机号登录" in text:
                 raise RuntimeError(login_err)
 
             # 2026-12-22 起千川乘方页面改版（计划视图表格不再渲染行），改为直接调用页面同源接口：
             # 1) 计划列表 + 单条计划详情（拿成本保障「保」状态）
             # 2) 分时数据 3) 操作日志
-            api = await page.evaluate(JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
+            api = await _eval_retry(page, JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
             summary, plans, total_count = {}, [], 0
             if api and api.get("ok") and api.get("plans"):
                 plans = [build_plan_from_api(x) for x in (api.get("plans") or [])]
@@ -792,7 +826,7 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                 # 兜底：如果页面改回旧表格样式，仍按老办法读表格
                 async def _wait_rows(seconds: int) -> int:
                     for _ in range(seconds):
-                        n = await page.evaluate("() => document.querySelectorAll('tr[data-row-key]').length")
+                        n = await _eval_retry(page, "() => document.querySelectorAll('tr[data-row-key]').length", tries=3)
                         if n and n > 1:
                             return n
                         await asyncio.sleep(1)
@@ -806,12 +840,12 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                         pass
                     n = await _wait_rows(12)
                 await page.wait_for_timeout(800)
-                rows = await page.evaluate(JS_ROWS)
+                rows = await _eval_retry(page, JS_ROWS, tries=3)
                 summary, plans, total_count = parse_plans_from_rows(rows)
             if not plans:
                 err = str((api or {}).get("error") or "")
                 code = (api or {}).get("code")
-                if "登录" in err or code in (401, 10001, 10002):
+                if "登录" in err or "403" in err or "401" in err or code in (401, 403, 10001, 10002):
                     raise RuntimeError(login_err)
                 raise RuntimeError(
                     "没读到乘方计划列表" + (f"（{err}）" if err else "")
@@ -819,12 +853,12 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                 )
 
             ids = [p["id"] for p in plans if p.get("id")]
-            hourly = await page.evaluate(
-                JS_HOURLY,
+            hourly = await _eval_retry(
+                page, JS_HOURLY,
                 {"ids": ids, "aavid": aavid, "start": start_str, "end": end_str},
             )
-            logs = await page.evaluate(
-                JS_LOGS,
+            logs = await _eval_retry(
+                page, JS_LOGS,
                 {"ids": ids, "aavid": aavid, "start": start_str, "end": log_end},
             )
             hrows = (hourly or {}).get("rows") or []
