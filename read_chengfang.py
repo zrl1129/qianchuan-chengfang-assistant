@@ -944,6 +944,27 @@ async def _goto_lenient(page, url: str, timeout: int = 30000) -> None:
         pass
 
 
+async def _ensure_qianchuan_page(ctx, aavid: str, timeout: int = 20):
+    """旧接口必须在 qianchuan.jinritemai.com 源下发；确保有千川计划页并返回它。
+
+    12/23 升级版登录后默认落在 business.oceanengine.com，直接在该域请求
+    /ad/api/pmc/v1/... 会返回 40001 未登录；打开千川计划页后同源请求即恢复。
+    """
+    qc = next((p for p in ctx.pages if "qianchuan.jinritemai.com/overall-prom" in (p.url or "") and aavid in (p.url or "")), None)
+    if qc is not None:
+        return qc
+    qc = await ctx.new_page()
+    try:
+        await _goto_lenient(qc, LIST_URL.format(aavid=aavid))
+    except Exception:
+        pass
+    for _ in range(timeout):
+        await asyncio.sleep(1)
+        if "qianchuan.jinritemai.com/overall-prom" in (qc.url or ""):
+            break
+    return qc
+
+
 async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
     from playwright.async_api import async_playwright
 
@@ -1007,11 +1028,18 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
             ):
                 raise RuntimeError(login_err)
 
+            # 旧接口必须在 qianchuan.jinritemai.com 源下发；落在升级版页面时自动补开千川计划页
+            try:
+                page = await _ensure_qianchuan_page(ctx, aavid) or page
+                await asyncio.sleep(1)
+            except Exception:
+                pass
+
             # 2026-12-22 起千川乘方页面改版（计划视图表格不再渲染行），改为直接调用页面同源接口：
             # 1) 计划列表 + 单条计划详情（拿成本保障「保」状态）
             # 2) 分时数据 3) 操作日志
             api = None
-            for _ in range(2):
+            for _ in range(3):
                 try:
                     api = await _eval_retry(page, JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
                 except Exception:
@@ -2188,8 +2216,7 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
 
     # ---------------- 结论（Hero）
     ebp_note = (
-        " 注：12/23 巨量引擎升级版暂不提供「保」标记、分时与操作日志，"
-        "赔付资格请以平台页面为准；下面计划、消耗、订单、ROI 均为实时真实值。"
+        " 注：本次未取到分时与操作日志，赔付资格请以平台页面为准；计划、消耗、订单、ROI 均为实时真实值。"
         if (not data.get("hourly_ok") and not data.get("logs_ok")) else ""
     )
     if ana["eligible_n"] > 0:
@@ -2201,12 +2228,8 @@ def build_report(data: dict, ana: dict, aavid: str) -> str:
         )
     elif ana["insured_n"] == 0:
         hero_cls = "bad"
-        hero_title = "升级版数据已读取（保标记暂不可读）" if ebp_note else "今天没有可赔付的计划"
-        hero_sub = (
-            f"共 {len(comps)} 条计划已读到实时消耗与订单；升级版暂不显示「保」标记与分时/日志，"
-            "无法自动判定赔付资格，请以平台页面为准。"
-            if ebp_note else "当前没有任何计划处于成本保障范围（列表状态里没有「保」）。"
-        )
+        hero_title = "今天没有可赔付的计划"
+        hero_sub = "当前没有任何计划处于成本保障范围（列表状态里没有「保」）。"
     else:
         hero_cls = "bad"
         hero_title = "今天拿不到赔付"
