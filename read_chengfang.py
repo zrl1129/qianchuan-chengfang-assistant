@@ -213,14 +213,9 @@ def _clear_helper_login_cookies(url: str = QIANCHUAN_HOME) -> None:
             browser = await pw.chromium.connect_over_cdp(CDP)
             ctx = browser.contexts[0]
             cookies = await ctx.cookies()
-            kill = [
-                c for c in cookies
-                if any(k in (c.get("domain") or "") for k in (
-                    "oceanengine.com", "jinritemai.com", "bytedance.com", "bytedanceapi.com",
-                ))
-            ]
-            if kill:
-                await ctx.clear_cookies(cookies=kill)
+            # 专用 profile 只用于千川登录，清掉全部旧 cookie 即可强制回到扫码页
+            if cookies:
+                await ctx.clear_cookies()
             page = next((p for p in ctx.pages if (p.url or "").startswith("http")), None)
             if page is None:
                 page = await ctx.new_page()
