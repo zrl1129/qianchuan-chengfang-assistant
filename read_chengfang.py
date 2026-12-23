@@ -220,7 +220,7 @@ def _clear_helper_login_cookies(url: str = QIANCHUAN_HOME) -> None:
             if page is None:
                 page = await ctx.new_page()
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                await page.goto(url, wait_until="commit", timeout=30000)
             except Exception:
                 pass
 
@@ -243,10 +243,41 @@ def login_mode() -> int:
     except Exception as e:
         log(f"清理旧登录态时遇到提示：{e}（不影响，请继续在窗口里操作）")
     log("")
-    log("请在弹出的窗口里用抖音 App 扫码登录千川：")
+    log("请在弹出的窗口里用抖音 App 扫码登录千川（手机上点「确认登录」）：")
     log("  ★ 一定要用你平时能看到千川账户的那个抖音号扫码（别用没有账户权限的号）")
-    log("登录成功、能看到千川计划页面后，直接关闭这个窗口即可。")
-    log("然后回到桌面双击「双击看乘方赔付.bat」就能用了。")
+    log("  ★ 这是工具专用窗口，和你自己 Chrome 的登录态是分开的，需要单独扫一次")
+    log("正在等待登录结果…")
+
+    async def _wait_login() -> bool:
+        from playwright.async_api import async_playwright
+        async with async_playwright() as pw:
+            browser = await pw.chromium.connect_over_cdp(CDP)
+            ctx = browser.contexts[0]
+            for _ in range(60):
+                await asyncio.sleep(2)
+                try:
+                    cookies = await ctx.cookies()
+                    has_session = any(
+                        c.get("name") in ("sessionid", "sessionid_ss")
+                        and "jinritemai.com" in (c.get("domain") or "")
+                        for c in cookies
+                    )
+                    pg = next((p for p in ctx.pages if "oceanengine.com" in (p.url or "") or "jinritemai.com" in (p.url or "")), None)
+                    url = (pg.url or "").lower() if pg else ""
+                    if has_session and "/login" not in url and "passport" not in url:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    try:
+        ok = asyncio.run(_wait_login())
+    except Exception:
+        ok = False
+    if ok:
+        log("✅ 登录成功！现在可以关掉这个专用窗口，回到桌面双击「双击看乘方赔付.bat」就能用了。")
+    else:
+        log("两分钟内还没检测到登录成功：请在专用窗口里完成扫码，并在手机上点「确认登录」。")
     return 0
 
 
@@ -805,6 +836,15 @@ async def _eval_retry(page, expr, arg=None, tries: int = 5, wait: float = 1.2):
     raise last
 
 
+async def _goto_lenient(page, url: str, timeout: int = 30000) -> None:
+    """千川升级版 SPA 长连接多，domcontentloaded 可能迟迟不触发；commit 后靠轮询等渲染即可。"""
+    try:
+        await page.goto(url, wait_until="commit", timeout=timeout)
+    except Exception:
+        # 超时不直接判定失败：页面往往已经在渲染，后面靠 URL 稳定 + 接口轮询确认
+        pass
+
+
 async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
     from playwright.async_api import async_playwright
 
@@ -818,24 +858,27 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
     async with async_playwright() as pw:
         browser = await pw.chromium.connect_over_cdp(CDP)
         ctx = browser.contexts[0]
+        target_url = LIST_URL.format(aavid=aavid)
         page = next((p for p in ctx.pages if "qianchuan.jinritemai.com" in (p.url or "")), None)
         created = False
         if page is None:
             page = await ctx.new_page()
             created = True
         try:
-            await page.goto(LIST_URL.format(aavid=aavid), wait_until="domcontentloaded", timeout=60000)
-            # 登录失效时千川会连续跳转到巨量引擎升级版/登录页，等 URL 稳定后再读，避免导航竞态
-            last_url, stable = page.url, 0
-            for _ in range(12):
-                await asyncio.sleep(0.5)
-                cur = page.url
-                if cur == last_url:
-                    stable += 1
-                    if stable >= 3:
-                        break
-                else:
-                    last_url, stable = cur, 0
+            on_target = "overall-prom" in (page.url or "") and aavid in (page.url or "")
+            if not on_target:
+                await _goto_lenient(page, target_url)
+                # 登录失效时千川会连续跳转到巨量引擎升级版/登录页，等 URL 稳定后再读，避免导航竞态
+                last_url, stable = page.url, 0
+                for _ in range(20):
+                    await asyncio.sleep(0.5)
+                    cur = page.url
+                    if cur == last_url:
+                        stable += 1
+                        if stable >= 3:
+                            break
+                    else:
+                        last_url, stable = cur, 0
             await asyncio.sleep(2)
 
             text = ""
@@ -861,7 +904,15 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
             # 2026-12-22 起千川乘方页面改版（计划视图表格不再渲染行），改为直接调用页面同源接口：
             # 1) 计划列表 + 单条计划详情（拿成本保障「保」状态）
             # 2) 分时数据 3) 操作日志
-            api = await _eval_retry(page, JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
+            api = None
+            for _ in range(3):
+                try:
+                    api = await _eval_retry(page, JS_PLANS, {"aavid": aavid, "start": start_str, "end": end_str})
+                except Exception:
+                    api = None
+                if api and api.get("ok") and api.get("plans"):
+                    break
+                await asyncio.sleep(2)
             summary, plans, total_count = {}, [], 0
             if api and api.get("ok") and api.get("plans"):
                 plans = [build_plan_from_api(x) for x in (api.get("plans") or [])]
@@ -879,7 +930,7 @@ async def fetch_all(aavid: str, close_browser: bool = False) -> dict:
                 n = await _wait_rows(12)
                 if n == 0:
                     try:
-                        await page.reload(wait_until="domcontentloaded", timeout=60000)
+                        await _goto_lenient(page, LIST_URL.format(aavid=aavid))
                     except Exception:
                         pass
                     n = await _wait_rows(12)
