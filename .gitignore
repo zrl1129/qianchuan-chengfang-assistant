@@ -16,3 +16,5 @@ history/
 _prod_test.html
 _shot_prod.*
 *.log
+_tmp/
+auto_ops_logs/
